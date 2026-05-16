@@ -9,7 +9,12 @@ const router = express.Router();
 
 // ─── Helper: Check membership ─────────────────────────────────────────────────
 const getMemberRole = (group, userId) => {
-  const m = group.members.find(m => m.user.toString() === userId.toString() && m.status === 'active');
+  const uid = userId.toString();
+  const m = group.members.find(m => {
+    // handle both populated (object) and unpopulated (ObjectId) user field
+    const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
+    return memberId === uid && m.status === 'active';
+  });
   return m ? m.role : null;
 };
 
@@ -110,7 +115,10 @@ router.post('/:groupId/join', protect, async (req, res, next) => {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
 
-    const alreadyMember = group.members.some(m => m.user.toString() === req.user._id.toString() && m.status === 'active');
+    const alreadyMember = group.members.some(m => {
+      const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
+      return memberId === req.user._id.toString() && m.status === 'active';
+    });
     if (alreadyMember) throw new AppError('Already a member', 409);
 
     if (group.privacy === 'invite_only') throw new AppError('This group is invite only', 403);
@@ -138,7 +146,10 @@ router.post('/:groupId/leave', protect, async (req, res, next) => {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
 
-    const memberIndex = group.members.findIndex(m => m.user.toString() === req.user._id.toString());
+    const memberIndex = group.members.findIndex(m => {
+      const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
+      return memberId === req.user._id.toString();
+    });
     if (memberIndex === -1) throw new AppError('Not a member', 400);
 
     // Creator cannot leave unless transferring
@@ -227,7 +238,9 @@ router.post('/:groupId/posts', protect, async (req, res, next) => {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
 
-    const role = getMemberRole(group, req.user._id);
+    // Re-fetch without populate for membership check
+    const groupRaw = await Group.findById(req.params.groupId);
+    const role = getMemberRole(groupRaw, req.user._id);
     if (!role) throw new AppError('You must be a member to post', 403);
 
     const { content, image } = req.body;
