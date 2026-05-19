@@ -148,8 +148,7 @@ class ApiClient {
     toggle2FA: () => this.post('/settings/2fa/toggle'),
   };
 
-  // ─── Static Pages ─────────────────────────────────────────────────────────
-  // Groups
+  // ─── Groups ───────────────────────────────────────────────────────────────
   groups = {
     list: (params = {}) => this.get(`/groups?${new URLSearchParams(params)}`),
     myGroups: () => this.get('/groups/my-groups'),

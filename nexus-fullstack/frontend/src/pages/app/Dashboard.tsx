@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { Link } from 'react-router';
 import { Briefcase, Users, MessageSquare, TrendingUp, ArrowRight, Bell, Bookmark } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -9,6 +10,14 @@ import api from '../../lib/api';
 
 export default function Dashboard() {
   const { user } = useAuth();
+  const navigate = useNavigate();
+
+  // Redirect recruiter to their own dashboard
+  useEffect(() => {
+    if (user?.role === 'recruiter') {
+      navigate('/recruiter/dashboard', { replace: true });
+    }
+  }, [user?.role]);
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [loadingSugg, setLoadingSugg] = useState(true);

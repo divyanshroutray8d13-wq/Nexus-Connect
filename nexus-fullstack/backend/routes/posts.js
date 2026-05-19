@@ -58,7 +58,7 @@ router.post('/:postId/like', protect, async (req, res, next) => {
     const post = await Post.findById(req.params.postId);
     if (!post) throw new AppError('Post not found', 404);
 
-    const isLiked = post.likes.includes(req.user._id);
+    const isLiked = post.likes.some(l => l.toString() === req.user._id.toString());
     if (isLiked) {
       post.likes = post.likes.filter((l) => l.toString() !== req.user._id.toString());
     } else {

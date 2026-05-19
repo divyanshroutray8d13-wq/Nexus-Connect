@@ -7,22 +7,33 @@ import { AppError } from '../middleware/errorHandler.js';
 
 const router = express.Router();
 
-// ─── Helper: Check membership ─────────────────────────────────────────────────
+// ─── Helper: Get a member's role (handles populated & unpopulated user field) ─
 const getMemberRole = (group, userId) => {
   const uid = userId.toString();
-  const m = group.members.find(m => {
-    // handle both populated (object) and unpopulated (ObjectId) user field
-    const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
-    return memberId === uid && m.status === 'active';
+  const member = group.members.find(m => {
+    const mid = m.user?._id ? m.user._id.toString() : m.user?.toString();
+    return mid === uid && m.status === 'active';
   });
-  return m ? m.role : null;
+  return member?.role || null;
 };
 
-// ─── List / Search Groups ─────────────────────────────────────────────────────
+// ─── Helper: Check if userId is in an array of ObjectIds ─────────────────────
+const inArray = (arr, userId) =>
+  arr.some(id => id.toString() === userId.toString());
+
+// ═════════════════════════════════════════════════════════════════════════════
+// GROUP CRUD
+// ═════════════════════════════════════════════════════════════════════════════
+
+// List / Search Groups
 router.get('/', optionalAuth, async (req, res, next) => {
   try {
     const { q, category, page = 1, limit = 20 } = req.query;
-    const filter = { isActive: true, privacy: { $in: ['public'] } };
+    const filter = { isActive: true };
+
+    // Non-logged-in users only see public groups
+    if (!req.user) filter.privacy = 'public';
+
     if (q) filter.$text = { $search: q };
     if (category) filter.category = category;
 
@@ -39,31 +50,38 @@ router.get('/', optionalAuth, async (req, res, next) => {
     const enriched = groups.map(g => ({
       ...g.toObject(),
       memberCount: g.members.filter(m => m.status === 'active').length,
-      isMember: req.user ? g.members.some(m => m.user.toString() === req.user._id.toString() && m.status === 'active') : false,
+      isMember: req.user ? inArray(g.members.filter(m => m.status === 'active').map(m => m.user), req.user._id) : false,
     }));
 
     res.json({ groups: enriched, total, page: parseInt(page) });
   } catch (err) { next(err); }
 });
 
-// ─── My Groups ────────────────────────────────────────────────────────────────
+// My Groups
 router.get('/my-groups', protect, async (req, res, next) => {
   try {
     const groups = await Group.find({
       'members.user': req.user._id,
       'members.status': 'active',
       isActive: true,
-    }).select('name slug description category coverImage avatar members').populate('createdBy', 'fullName avatar');
+    })
+      .select('name slug description category coverImage avatar members createdAt')
+      .populate('createdBy', 'fullName avatar');
 
-    res.json({ groups: groups.map(g => ({ ...g.toObject(), memberCount: g.members.filter(m => m.status === 'active').length })) });
+    res.json({
+      groups: groups.map(g => ({
+        ...g.toObject(),
+        memberCount: g.members.filter(m => m.status === 'active').length,
+      })),
+    });
   } catch (err) { next(err); }
 });
 
-// ─── Create Group ─────────────────────────────────────────────────────────────
+// Create Group
 router.post('/', protect, async (req, res, next) => {
   try {
     const { name, description, about, category, privacy, tags, rules, coverImage, avatar } = req.body;
-    if (!name || !description) throw new AppError('Name and description are required', 400);
+    if (!name?.trim() || !description?.trim()) throw new AppError('Name and description are required', 400);
 
     const group = await Group.create({
       name, description, about, category, privacy, tags, rules, coverImage, avatar,
@@ -71,19 +89,18 @@ router.post('/', protect, async (req, res, next) => {
       members: [{ user: req.user._id, role: 'admin', status: 'active' }],
     });
 
-    // Add group to user's groups
     await User.findByIdAndUpdate(req.user._id, { $addToSet: { groups: group._id } });
-
     res.status(201).json({ message: 'Group created!', group });
   } catch (err) { next(err); }
 });
 
-// ─── Get Single Group ─────────────────────────────────────────────────────────
+// Get Single Group
 router.get('/:groupId', optionalAuth, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId)
       .populate('createdBy', 'fullName avatar headline')
       .populate('members.user', 'fullName avatar headline')
+      .populate('pendingRequests', 'fullName avatar headline')
       .populate('posts.author', 'fullName avatar headline')
       .populate('posts.comments.author', 'fullName avatar');
 
@@ -91,47 +108,76 @@ router.get('/:groupId', optionalAuth, async (req, res, next) => {
 
     const memberRole = req.user ? getMemberRole(group, req.user._id) : null;
     const isMember = !!memberRole;
-    const isPending = req.user ? group.pendingRequests.some(id => id.toString() === req.user._id.toString()) : false;
+    const isPending = req.user ? inArray(group.pendingRequests.map(r => r._id || r), req.user._id) : false;
 
-    // Private groups: only members can see posts
-    const data = group.toObject();
-    data.memberCount = group.members.filter(m => m.status === 'active').length;
-    data.isMember = isMember;
-    data.memberRole = memberRole;
-    data.isPending = isPending;
+    const data = {
+      ...group.toObject(),
+      memberCount: group.members.filter(m => m.status === 'active').length,
+      isMember,
+      memberRole,
+      isPending,
+    };
 
-    if (group.privacy === 'private' && !isMember) {
+    // Private groups: non-members can't see posts or full member list
+    if (group.privacy !== 'public' && !isMember) {
       data.posts = [];
-      data.members = data.members.slice(0, 5); // preview only
     }
 
     res.json({ group: data });
   } catch (err) { next(err); }
 });
 
-// ─── Join Group ───────────────────────────────────────────────────────────────
-router.post('/:groupId/join', protect, async (req, res, next) => {
+// Update Group (admin only)
+router.patch('/:groupId', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
+    if (getMemberRole(group, req.user._id) !== 'admin') throw new AppError('Only admins can update the group', 403);
 
-    const alreadyMember = group.members.some(m => {
-      const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
-      return memberId === req.user._id.toString() && m.status === 'active';
-    });
-    if (alreadyMember) throw new AppError('Already a member', 409);
+    const allowed = ['name', 'description', 'about', 'category', 'privacy', 'tags', 'rules', 'coverImage', 'avatar'];
+    allowed.forEach(field => { if (req.body[field] !== undefined) group[field] = req.body[field]; });
+    await group.save();
 
+    res.json({ message: 'Group updated', group });
+  } catch (err) { next(err); }
+});
+
+// Delete Group (creator only)
+router.delete('/:groupId', protect, async (req, res, next) => {
+  try {
+    const group = await Group.findById(req.params.groupId);
+    if (!group) throw new AppError('Group not found', 404);
+    if (group.createdBy.toString() !== req.user._id.toString()) throw new AppError('Only the creator can delete this group', 403);
+
+    group.isActive = false;
+    await group.save();
+    await User.updateMany({ groups: group._id }, { $pull: { groups: group._id } });
+
+    res.json({ message: 'Group deleted' });
+  } catch (err) { next(err); }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// MEMBERSHIP
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Join Group
+router.post('/:groupId/join', protect, async (req, res, next) => {
+  try {
+    const group = await Group.findById(req.params.groupId);
+    if (!group || !group.isActive) throw new AppError('Group not found', 404);
     if (group.privacy === 'invite_only') throw new AppError('This group is invite only', 403);
 
+    const alreadyMember = getMemberRole(group, req.user._id);
+    if (alreadyMember) throw new AppError('You are already a member', 409);
+
     if (group.privacy === 'private') {
-      // Request to join
-      if (group.pendingRequests.includes(req.user._id)) throw new AppError('Request already sent', 409);
+      if (inArray(group.pendingRequests, req.user._id)) throw new AppError('Request already sent', 409);
       group.pendingRequests.push(req.user._id);
       await group.save();
       return res.json({ message: 'Join request sent. Waiting for approval.' });
     }
 
-    // Public group — join immediately
     group.members.push({ user: req.user._id, role: 'member', status: 'active' });
     await group.save();
     await User.findByIdAndUpdate(req.user._id, { $addToSet: { groups: group._id } });
@@ -140,24 +186,22 @@ router.post('/:groupId/join', protect, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// ─── Leave Group ──────────────────────────────────────────────────────────────
+// Leave Group
 router.post('/:groupId/leave', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
-
-    const memberIndex = group.members.findIndex(m => {
-      const memberId = m.user?._id ? m.user._id.toString() : m.user?.toString();
-      return memberId === req.user._id.toString();
-    });
-    if (memberIndex === -1) throw new AppError('Not a member', 400);
-
-    // Creator cannot leave unless transferring
     if (group.createdBy.toString() === req.user._id.toString()) {
-      throw new AppError('Group creator cannot leave. Transfer ownership or delete the group.', 400);
+      throw new AppError('Group creator cannot leave. Delete the group instead.', 400);
     }
 
-    group.members.splice(memberIndex, 1);
+    const idx = group.members.findIndex(m => {
+      const mid = m.user?._id ? m.user._id.toString() : m.user?.toString();
+      return mid === req.user._id.toString();
+    });
+    if (idx === -1) throw new AppError('You are not a member', 400);
+
+    group.members.splice(idx, 1);
     await group.save();
     await User.findByIdAndUpdate(req.user._id, { $pull: { groups: group._id } });
 
@@ -165,14 +209,12 @@ router.post('/:groupId/leave', protect, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// ─── Approve / Reject Join Request (admin/mod only) ──────────────────────────
+// Approve Join Request
 router.post('/:groupId/requests/:userId/approve', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
-
-    const role = getMemberRole(group, req.user._id);
-    if (!['admin', 'moderator'].includes(role)) throw new AppError('Not authorized', 403);
+    if (!['admin', 'moderator'].includes(getMemberRole(group, req.user._id))) throw new AppError('Not authorized', 403);
 
     group.pendingRequests = group.pendingRequests.filter(id => id.toString() !== req.params.userId);
     group.members.push({ user: req.params.userId, role: 'member', status: 'active' });
@@ -183,13 +225,12 @@ router.post('/:groupId/requests/:userId/approve', protect, async (req, res, next
   } catch (err) { next(err); }
 });
 
+// Reject Join Request
 router.post('/:groupId/requests/:userId/reject', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
-
-    const role = getMemberRole(group, req.user._id);
-    if (!['admin', 'moderator'].includes(role)) throw new AppError('Not authorized', 403);
+    if (!['admin', 'moderator'].includes(getMemberRole(group, req.user._id))) throw new AppError('Not authorized', 403);
 
     group.pendingRequests = group.pendingRequests.filter(id => id.toString() !== req.params.userId);
     await group.save();
@@ -198,70 +239,74 @@ router.post('/:groupId/requests/:userId/reject', protect, async (req, res, next)
   } catch (err) { next(err); }
 });
 
-// ─── Update Group (admin only) ────────────────────────────────────────────────
-router.patch('/:groupId', protect, async (req, res, next) => {
+// Remove Member (admin/mod only)
+router.delete('/:groupId/members/:userId', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
+    if (!['admin', 'moderator'].includes(getMemberRole(group, req.user._id))) throw new AppError('Not authorized', 403);
 
-    const role = getMemberRole(group, req.user._id);
-    if (role !== 'admin') throw new AppError('Only admins can update the group', 403);
-
-    const allowed = ['name', 'description', 'about', 'category', 'privacy', 'tags', 'rules', 'coverImage', 'avatar'];
-    allowed.forEach(field => { if (req.body[field] !== undefined) group[field] = req.body[field]; });
+    group.members = group.members.filter(m => {
+      const mid = m.user?._id ? m.user._id.toString() : m.user?.toString();
+      return mid !== req.params.userId;
+    });
     await group.save();
+    await User.findByIdAndUpdate(req.params.userId, { $pull: { groups: group._id } });
 
-    res.json({ message: 'Group updated', group });
+    res.json({ message: 'Member removed' });
   } catch (err) { next(err); }
 });
 
-// ─── Delete Group (admin only) ────────────────────────────────────────────────
-router.delete('/:groupId', protect, async (req, res, next) => {
+// Update Member Role (admin only)
+router.patch('/:groupId/members/:userId/role', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
-    if (group.createdBy.toString() !== req.user._id.toString()) throw new AppError('Only creator can delete', 403);
+    if (getMemberRole(group, req.user._id) !== 'admin') throw new AppError('Admins only', 403);
 
-    group.isActive = false;
+    const member = group.members.find(m => {
+      const mid = m.user?._id ? m.user._id.toString() : m.user?.toString();
+      return mid === req.params.userId;
+    });
+    if (!member) throw new AppError('Member not found', 404);
+
+    member.role = req.body.role;
     await group.save();
-
-    // Remove from all members' groups list
-    await User.updateMany({ groups: group._id }, { $pull: { groups: group._id } });
-
-    res.json({ message: 'Group deleted' });
+    res.json({ message: `Role updated to ${req.body.role}` });
   } catch (err) { next(err); }
 });
 
-// ─── Create Post in Group ─────────────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════════════════════════
+// POSTS
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Create Post
 router.post('/:groupId/posts', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
-    if (!group) throw new AppError('Group not found', 404);
-
-    // Re-fetch without populate for membership check
-    const groupRaw = await Group.findById(req.params.groupId);
-    const role = getMemberRole(groupRaw, req.user._id);
-    if (!role) throw new AppError('You must be a member to post', 403);
+    if (!group || !group.isActive) throw new AppError('Group not found', 404);
+    if (!getMemberRole(group, req.user._id)) throw new AppError('You must be a member to post', 403);
 
     const { content, image } = req.body;
-    if (!content?.trim()) throw new AppError('Post content required', 400);
+    if (!content?.trim() && !image) throw new AppError('Post must have content or an image', 400);
 
-    const newPostData = { author: req.user._id, content };
-    if (image) newPostData.image = image;
-    group.posts.unshift(newPostData);
+    const postData = { author: req.user._id, content: content?.trim() || '' };
+    if (image) postData.image = image;
+
+    group.posts.unshift(postData);
     group.totalPosts += 1;
     await group.save();
 
-    // Re-fetch the group to get populated author
+    // Re-populate the group to get the new post with author details
     const updated = await Group.findById(group._id)
-      .populate({ path: 'posts.author', select: 'fullName avatar headline', options: { limit: 1 } });
+      .populate('posts.author', 'fullName avatar headline')
+      .select('posts');
 
-    const newPost = updated.posts[0];
-    res.status(201).json({ post: newPost });
+    res.status(201).json({ post: updated.posts[0] });
   } catch (err) { next(err); }
 });
 
-// ─── Like / Unlike Group Post ─────────────────────────────────────────────────
+// Like / Unlike Post
 router.post('/:groupId/posts/:postId/like', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
@@ -270,7 +315,7 @@ router.post('/:groupId/posts/:postId/like', protect, async (req, res, next) => {
     const post = group.posts.id(req.params.postId);
     if (!post) throw new AppError('Post not found', 404);
 
-    const isLiked = post.likes.includes(req.user._id);
+    const isLiked = post.likes.some(id => id.toString() === req.user._id.toString());
     if (isLiked) {
       post.likes = post.likes.filter(id => id.toString() !== req.user._id.toString());
     } else {
@@ -282,31 +327,35 @@ router.post('/:groupId/posts/:postId/like', protect, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// ─── Comment on Group Post ────────────────────────────────────────────────────
+// Comment on Post
 router.post('/:groupId/posts/:postId/comments', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) throw new AppError('Group not found', 404);
-
-    const role = getMemberRole(group, req.user._id);
-    if (!role) throw new AppError('Members only', 403);
+    if (!getMemberRole(group, req.user._id)) throw new AppError('Members only', 403);
 
     const post = group.posts.id(req.params.postId);
     if (!post) throw new AppError('Post not found', 404);
 
     const { content } = req.body;
-    if (!content?.trim()) throw new AppError('Comment required', 400);
+    if (!content?.trim()) throw new AppError('Comment cannot be empty', 400);
 
-    post.comments.push({ author: req.user._id, content });
+    post.comments.push({ author: req.user._id, content: content.trim() });
     await group.save();
-    await group.populate('posts.comments.author', 'fullName avatar');
 
-    const comment = post.comments[post.comments.length - 1];
-    res.status(201).json({ comment });
+    // Re-fetch to get populated author
+    const updated = await Group.findById(group._id)
+      .populate('posts.comments.author', 'fullName avatar')
+      .select('posts');
+
+    const updatedPost = updated.posts.id(req.params.postId);
+    const newComment = updatedPost.comments[updatedPost.comments.length - 1];
+
+    res.status(201).json({ comment: newComment });
   } catch (err) { next(err); }
 });
 
-// ─── Delete Group Post ────────────────────────────────────────────────────────
+// Delete Post (author or admin/mod)
 router.delete('/:groupId/posts/:postId', protect, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId);
@@ -315,9 +364,9 @@ router.delete('/:groupId/posts/:postId', protect, async (req, res, next) => {
     const post = group.posts.id(req.params.postId);
     if (!post) throw new AppError('Post not found', 404);
 
-    const role = getMemberRole(group, req.user._id);
     const isAuthor = post.author.toString() === req.user._id.toString();
-    if (!isAuthor && !['admin', 'moderator'].includes(role)) throw new AppError('Not authorized', 403);
+    const isMod = ['admin', 'moderator'].includes(getMemberRole(group, req.user._id));
+    if (!isAuthor && !isMod) throw new AppError('Not authorized to delete this post', 403);
 
     post.deleteOne();
     group.totalPosts = Math.max(0, group.totalPosts - 1);
@@ -327,49 +376,15 @@ router.delete('/:groupId/posts/:postId', protect, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// ─── Get Group Members ────────────────────────────────────────────────────────
+// Get Group Members
 router.get('/:groupId/members', optionalAuth, async (req, res, next) => {
   try {
     const group = await Group.findById(req.params.groupId)
-      .populate('members.user', 'fullName avatar headline location');
+      .populate('members.user', 'fullName avatar headline location')
+      .select('members');
     if (!group) throw new AppError('Group not found', 404);
 
-    const activeMembers = group.members.filter(m => m.status === 'active');
-    res.json({ members: activeMembers });
-  } catch (err) { next(err); }
-});
-
-// ─── Promote / Demote Member (admin only) ─────────────────────────────────────
-router.patch('/:groupId/members/:userId/role', protect, async (req, res, next) => {
-  try {
-    const group = await Group.findById(req.params.groupId);
-    if (!group) throw new AppError('Group not found', 404);
-
-    if (getMemberRole(group, req.user._id) !== 'admin') throw new AppError('Admins only', 403);
-
-    const member = group.members.find(m => m.user.toString() === req.params.userId);
-    if (!member) throw new AppError('Member not found', 404);
-
-    member.role = req.body.role;
-    await group.save();
-    res.json({ message: `Role updated to ${req.body.role}` });
-  } catch (err) { next(err); }
-});
-
-// ─── Remove Member (admin/mod only) ──────────────────────────────────────────
-router.delete('/:groupId/members/:userId', protect, async (req, res, next) => {
-  try {
-    const group = await Group.findById(req.params.groupId);
-    if (!group) throw new AppError('Group not found', 404);
-
-    const role = getMemberRole(group, req.user._id);
-    if (!['admin', 'moderator'].includes(role)) throw new AppError('Not authorized', 403);
-
-    group.members = group.members.filter(m => m.user.toString() !== req.params.userId);
-    await group.save();
-    await User.findByIdAndUpdate(req.params.userId, { $pull: { groups: group._id } });
-
-    res.json({ message: 'Member removed' });
+    res.json({ members: group.members.filter(m => m.status === 'active') });
   } catch (err) { next(err); }
 });
 
