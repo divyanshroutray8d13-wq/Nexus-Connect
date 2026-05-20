@@ -1,6 +1,6 @@
 import express from 'express';
 import Job from '../models/Job.js';
-import { protect, optionalAuth } from '../middleware/auth.js';
+import { protect, optionalAuth, restrictTo } from '../middleware/auth.js';
 import { AppError } from '../middleware/errorHandler.js';
 
 const router = express.Router();
@@ -65,7 +65,7 @@ router.get('/me/saved', protect, async (req, res, next) => {
 });
 
 // ─── Post a Job ───────────────────────────────────────────────────────────────
-router.post('/', protect, async (req, res, next) => {
+router.post('/', protect, restrictTo('recruiter', 'admin'), async (req, res, next) => {
   try {
     const job = await Job.create({ ...req.body, postedBy: req.user._id });
     res.status(201).json({ message: 'Job posted!', job });
